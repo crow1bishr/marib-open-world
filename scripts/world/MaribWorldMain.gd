@@ -3,24 +3,16 @@ extends Node3D
 const DayNightScript := preload("res://scripts/world/DayNightManager.gd")
 const ChunkStreamerScript := preload("res://scripts/world/ChunkStreamer.gd")
 const DesertPropsScript := preload("res://scripts/world/DesertProps.gd")
+const PlayerScript := preload("res://scripts/player/PlayerController.gd")
 const ExplorerHudScript := preload("res://scripts/ui/ExplorerHUD.gd")
 
 var _manifest: Dictionary = {}
 var _landmarks: Array = []
 var _landmark_idx: int = 0
 var _current_lm_name: String = "وسط مدينة مأرب"
+var _safe_spawn: Vector3 = Vector3(0.0, 0.5, 0.0)
 
-var _explorer: CharacterBody3D = null
-var _cam_pivot: Node3D = null
-var _camera: Camera3D = null
-var _yaw: float = 0.0
-var _pitch: float = -0.35
-
-var _fly_mode: bool = true
-var _move_vec: Vector2 = Vector2.ZERO
-var _jump_queued: bool = false
-var _gravity: float = 9.8
-
+var _player: CharacterBody3D = null
 var _day_night: Node = null
 var _streamer: Node3D = null
 var _hud: CanvasLayer = null
@@ -61,23 +53,23 @@ func _ready() -> void:
 	add_child(props)
 	props.setup_props(_manifest, ar_font)
 
-	_setup_explorer()
+	_player = PlayerScript.new()
+	_player.position = _safe_spawn
+	add_child(_player)
 
 	_hud = ExplorerHudScript.new()
 	add_child(_hud)
 	_hud.setup_hud(ar_font)
-	_hud.move_changed.connect(func(v: Vector2) -> void: _move_vec = v)
-	_hud.look_dragged.connect(_on_look_dragged)
-	_hud.toggle_fly_pressed.connect(_on_toggle_fly)
+	_hud.move_changed.connect(func(v: Vector2) -> void: _player.set_move_input(v))
+	_hud.look_dragged.connect(func(d: Vector2) -> void: _player.add_look_delta(d))
+	_hud.toggle_sprint_pressed.connect(_on_toggle_sprint)
+	_hud.cycle_outfit_pressed.connect(func() -> void: _player.cycle_outfit())
 	_hud.toggle_time_pressed.connect(func() -> void: _day_night.cycle_preset())
 	_hud.next_landmark_pressed.connect(_on_next_landmark)
-	_hud.jump_pressed.connect(_on_jump_or_ascend)
+	_hud.jump_pressed.connect(func() -> void: _player.request_jump_or_ascend())
 
-	_streamer.update_player_position(_explorer.global_position)
-	print("MaribWorld initialized: chunks=%d landmarks=%d" % [
-		(_manifest.get("chunks", []) as Array).size(),
-		_landmarks.size()
-	])
+	_streamer.update_player_position(_player.global_position)
+	print("MaribWorld Phase 5 initialized: spawn=%s landmarks=%d" % [str(_safe_spawn), _landmarks.size()])
 
 func _load_map_metadata() -> void:
 	if FileAccess.file_exists("res://maps/processed/marib_manifest.json"):
@@ -94,6 +86,13 @@ func _load_map_metadata() -> void:
 				var nm: String = str(d.get("name", ""))
 				if not nm.is_empty() and not nm.begins_with("Unnamed"):
 					_landmarks.append(d)
+	if FileAccess.file_exists("res://maps/processed/marib_props.json"):
+		var pf: FileAccess = FileAccess.open("res://maps/processed/marib_props.json", FileAccess.READ)
+		var pparsed: Variant = JSON.parse_string(pf.get_as_text())
+		if pparsed is Dictionary:
+			var sp: Array = pparsed.get("safe_spawn", [0.0, 0.5, 0.0])
+			if sp.size() >= 3:
+				_safe_spawn = Vector3(float(sp[0]), float(sp[1]) + 0.5, float(sp[2]))
 
 func _load_arabic_font() -> Font:
 	if ResourceLoader.exists("res://assets/fonts/ArabicFont.ttf"):
@@ -116,92 +115,35 @@ func _create_shared_city_material() -> StandardMaterial3D:
 		mat.emission_energy_multiplier = 0.0
 	return mat
 
-func _setup_explorer() -> void:
-	_explorer = CharacterBody3D.new()
-	_explorer.position = Vector3(0.0, 18.0, 0.0)
-	add_child(_explorer)
-
-	var col: CollisionShape3D = CollisionShape3D.new()
-	var cap: CapsuleShape3D = CapsuleShape3D.new()
-	cap.radius = 0.4
-	cap.height = 1.8
-	col.shape = cap
-	_explorer.add_child(col)
-
-	_cam_pivot = Node3D.new()
-	_cam_pivot.position = Vector3(0.0, 1.5, 0.0)
-	_explorer.add_child(_cam_pivot)
-
-	_camera = Camera3D.new()
-	_camera.current = true
-	_camera.far = 650.0
-	_cam_pivot.add_child(_camera)
-
-func _on_look_dragged(rel: Vector2) -> void:
-	_yaw -= rel.x * 0.0055
-	_pitch = clampf(_pitch - rel.y * 0.0045, -1.25, 1.15)
-	_explorer.rotation.y = _yaw
-	_cam_pivot.rotation.x = _pitch
-
-func _on_toggle_fly() -> void:
-	_fly_mode = not _fly_mode
-	_explorer.velocity = Vector3.ZERO
-	if not _fly_mode and _explorer.global_position.y > 40.0:
-		_explorer.global_position.y = 12.0
-	_hud.set_fly_label(_fly_mode)
-
-func _on_jump_or_ascend() -> void:
-	if _fly_mode:
-		_explorer.global_position.y = minf(140.0, _explorer.global_position.y + 8.0)
-	else:
-		_jump_queued = true
+func _on_toggle_sprint() -> void:
+	var locked: bool = _player.toggle_sprint_lock()
+	_hud.set_sprint_label(locked)
 
 func _on_next_landmark() -> void:
 	if _landmarks.is_empty():
 		return
 	var lm: Dictionary = _landmarks[_landmark_idx % _landmarks.size()]
 	_landmark_idx += 1
-	var target_y: float = 22.0 if _fly_mode else 4.0
-	_explorer.velocity = Vector3.ZERO
-	_explorer.global_position = Vector3(float(lm.get("x", 0.0)), target_y, float(lm.get("z", 0.0)))
+	_player.velocity = Vector3.ZERO
+	_player.global_position = Vector3(float(lm.get("x", 0.0)), 6.0, float(lm.get("z", 0.0)))
 	_current_lm_name = str(lm.get("name", "معلم"))
-	_streamer.update_player_position(_explorer.global_position)
+	_streamer.update_player_position(_player.global_position)
 
-func _physics_process(delta: float) -> void:
-	var basis: Basis = _explorer.global_transform.basis
-	var forward: Vector3 = -basis.z
-	var right: Vector3 = basis.x
-	var move_2d: Vector2 = _move_vec
-
-	if _fly_mode:
-		var fly_dir: Vector3 = (right * move_2d.x + _cam_pivot.global_transform.basis.z * move_2d.y)
-		if fly_dir.length() > 1.0:
-			fly_dir = fly_dir.normalized()
-		_explorer.global_position += fly_dir * 34.0 * delta
-		_explorer.global_position.y = clampf(_explorer.global_position.y, 1.8, 160.0)
-	else:
-		if not _explorer.is_on_floor():
-			_explorer.velocity.y -= _gravity * delta
-		if _jump_queued and _explorer.is_on_floor():
-			_explorer.velocity.y = 6.2
-		_jump_queued = false
-
-		var walk_dir: Vector3 = (right * move_2d.x + forward * (-move_2d.y))
-		walk_dir.y = 0.0
-		if walk_dir.length() > 0.05:
-			walk_dir = walk_dir.normalized()
-			_explorer.velocity.x = walk_dir.x * 8.0
-			_explorer.velocity.z = walk_dir.z * 8.0
-		else:
-			_explorer.velocity.x = move_toward(_explorer.velocity.x, 0.0, 48.0 * delta)
-			_explorer.velocity.z = move_toward(_explorer.velocity.z, 0.0, 48.0 * delta)
-		_explorer.move_and_slide()
-
-	_streamer.update_player_position(_explorer.global_position)
+func _physics_process(_delta: float) -> void:
+	if _player != null and _streamer != null:
+		_streamer.update_player_position(_player.global_position)
 
 func _process(_delta: float) -> void:
-	if _hud != null and _streamer != null and _day_night != null:
+	if _hud != null and _streamer != null and _day_night != null and _player != null:
 		var fps: int = int(Engine.get_frames_per_second())
 		var mem_mb: float = float(OS.get_static_memory_usage()) / (1024.0 * 1024.0)
 		var cinfo: Dictionary = _streamer.get_current_chunk_info()
-		_hud.update_status(fps, mem_mb, cinfo, _day_night.get_time_label_ar(), _current_lm_name)
+		_hud.update_status(
+			fps,
+			mem_mb,
+			cinfo,
+			_day_night.get_time_label_ar(),
+			_player.get_anim_state_ar(),
+			_player.get_outfit_name(),
+			_current_lm_name
+		)

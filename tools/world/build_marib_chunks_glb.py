@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Build 256 Binary glTF 2.0 (.glb) chunks from processed Marib OSM JSON files:
-  - Detailed multi-story Yemeni buildings + rooftop parapets & tanks
-  - Verified Mosque dome & minaret geometry where OSM marks building=mosque or place_of_worship
-  - Procedural_Yemeni_Fill buildings in sparse chunks respecting road setback
-  - 3D asphalt/unpaved road ribbons + raised sidewalks + streetlights (lit at night)
-  - Desert base terrain with seamless edge-tapered sand dunes in empty outer chunks
-  - Godot '-col' node suffixes for automatic StaticBody3D trimesh collision on import
+Build 256 Binary glTF 2.0 (.glb) chunks and maps/processed/marib_props.json:
+  - Wider lane-marked roads + true 3D raised/beveled sidewalks with painted curb blocks
+  - Streetlights along primary/secondary/tertiary roads avoiding cross-street intersections
+  - Multi-story Yemeni buildings + verified Mosque domes/minarets + shop canopies
+  - Seamless edge-tapered sand dunes in NO_DATA_EMPTY chunks
+  - Procedural street palms, planters, bollards, and market canopies exported into marib_props.json
 """
 import hashlib
 import json
@@ -19,11 +18,7 @@ CELL = 0.25
 PAD = 0.012
 
 def tile_uv_box(col: int, row: int) -> tuple[float, float, float, float]:
-    u0 = col * CELL + PAD
-    v0 = row * CELL + PAD
-    u1 = (col + 1) * CELL - PAD
-    v1 = (row + 1) * CELL - PAD
-    return u0, v0, u1, v1
+    return col * CELL + PAD, row * CELL + PAD, (col + 1) * CELL - PAD, (row + 1) * CELL - PAD
 
 def deterministic_rng_seed(val: int) -> int:
     h = hashlib.md5(str(val).encode("utf-8")).hexdigest()
@@ -39,6 +34,17 @@ def compute_tri_normal(p0, p1, p2) -> tuple[float, float, float]:
     if ln < 1e-8:
         return (0.0, 1.0, 0.0)
     return (nx / ln, ny / ln, nz / ln)
+
+def effective_road_width(hw: str, raw_w: float) -> float:
+    if hw in ("motorway", "trunk", "primary"):
+        return max(raw_w, 13.0)
+    if hw in ("trunk_link", "primary_link", "secondary"):
+        return max(raw_w, 10.5)
+    if hw in ("tertiary", "tertiary_link"):
+        return max(raw_w, 9.0)
+    if hw in ("residential", "unclassified"):
+        return max(raw_w, 7.2)
+    return max(raw_w, 4.5)
 
 class MeshBuilder:
     def __init__(self) -> None:
@@ -210,14 +216,20 @@ def point_in_any_tri(pt, tris) -> bool:
             return True
     return False
 
-def infer_building_style_and_floors(bld: dict, poly: list[tuple[float, float]], road_segs: list[tuple[float, float, float, float]], mosque_pts: list[tuple[float, float]]) -> tuple[int, int, int, tuple[float, float, float, float], bool]:
+def point_clear_of_roads(px: float, pz: float, all_roads_info: list[tuple[float, float, float, float, float]], extra_margin: float) -> bool:
+    for ax, az, bx, bz, hw in all_roads_info:
+        if point_to_seg_dist(px, pz, ax, az, bx, bz) < (hw + extra_margin):
+            return False
+    return True
+
+def infer_building_style_and_floors(bld: dict, poly: list[tuple[float, float]], road_segs: list[tuple[float, float, float, float, float]], mosque_pts: list[tuple[float, float]]) -> tuple[int, int, int, tuple[float, float, float, float], bool]:
     xs = [p[0] for p in poly]
     zs = [p[1] for p in poly]
     area = abs(sum(poly[i][0] * poly[(i + 1) % len(poly)][1] - poly[(i + 1) % len(poly)][0] * poly[i][1] for i in range(len(poly)))) * 0.5
     cx, cz = sum(xs) / len(xs), sum(zs) / len(zs)
 
     min_rd_dist = 999.0
-    for ax, az, bx, bz in road_segs:
+    for ax, az, bx, bz, _ in road_segs:
         d = point_to_seg_dist(cx, cz, ax, az, bx, bz)
         if d < min_rd_dist:
             min_rd_dist = d
@@ -248,7 +260,7 @@ def infer_building_style_and_floors(bld: dict, poly: list[tuple[float, float]], 
         if min_rd_dist < 18.0 and floors < 3 and area >= 80.0:
             floors += 1
 
-    is_commercial = (min_rd_dist < 22.0) or b_type in ("commercial", "retail", "shop", "hotel", "office")
+    is_commercial = (min_rd_dist < 24.0) or b_type in ("commercial", "retail", "shop", "hotel", "office")
     if is_mosque:
         ground_tile = (3, 0)
         upper_tile = (3, 0)
@@ -304,9 +316,9 @@ def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floo
                     mb.add_quad((bx0, yb, bz0), (bx1, yb, bz1), (bx1, yt, bz1), (bx0, yt, bz0), (nx, 0.0, nz), u0, v0, u1, v1, ao_bot, c_top)
 
             if f == 0 and has_awning and not is_mosque and i == 0 and seg_len >= 4.0:
-                aw_d = 0.85
+                aw_d = 0.95
                 aw_y0 = 2.95
-                aw_y1 = 2.65
+                aw_y1 = 2.60
                 au0, av0, au1, av1 = tile_uv_box(1, 2)
                 p0 = (x0, aw_y0, z0)
                 p1 = (x1, aw_y0, z1)
@@ -357,41 +369,39 @@ def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floo
             mb.add_box(rcx + tank_dx, roof_y, rcz, 1.1, 1.35, 1.1, 2, 2, (0.95, 0.97, 1.0, 1.0))
 
 def add_streetlight(mb: MeshBuilder, px: float, pz: float, dir_to_road_x: float, dir_to_road_z: float) -> None:
-    # Pole (metallic grey from water tank/metal tile)
-    pole_tint = (0.45, 0.48, 0.52, 1.0)
-    mb.add_box(px, 0.0, pz, 0.16, 6.2, 0.16, 2, 2, pole_tint)
-    # Arm reaching over road
-    arm_cx = px + dir_to_road_x * 0.65
-    arm_cz = pz + dir_to_road_z * 0.65
-    arm_sx = 1.35 if abs(dir_to_road_x) > abs(dir_to_road_z) else 0.14
-    arm_sz = 1.35 if abs(dir_to_road_z) >= abs(dir_to_road_x) else 0.14
-    mb.add_box(arm_cx, 6.05, arm_cz, arm_sx, 0.12, arm_sz, 2, 2, pole_tint)
-    # Lamp head (bottom face UV inside glowing sign rectangle of tile (1, 0)!)
-    lx = px + dir_to_road_x * 1.15
-    lz = pz + dir_to_road_z * 1.15
-    mb.add_box(lx, 5.92, lz, 0.46, 0.16, 0.34, 2, 2, (0.30, 0.32, 0.35, 1.0))
-    # Glowing bulb face pointing down (-Y) mapped to warm amber lit patch of cell (1,0)
-    # Cell (1,0) is u=[0.25..0.50], v=[0.0..0.25]; warm sign rectangle is roughly u=[0.28..0.47], v=[0.04..0.05]
+    pole_tint = (0.42, 0.45, 0.50, 1.0)
+    # Base collar sitting on sidewalk (y=0.20)
+    mb.add_box(px, 0.16, pz, 0.34, 0.45, 0.34, 2, 2, (0.30, 0.32, 0.36, 1.0))
+    mb.add_box(px, 0.20, pz, 0.16, 6.3, 0.16, 2, 2, pole_tint)
+    arm_cx = px + dir_to_road_x * 0.72
+    arm_cz = pz + dir_to_road_z * 0.72
+    arm_sx = 1.45 if abs(dir_to_road_x) > abs(dir_to_road_z) else 0.14
+    arm_sz = 1.45 if abs(dir_to_road_z) >= abs(dir_to_road_x) else 0.14
+    mb.add_box(arm_cx, 6.38, arm_cz, arm_sx, 0.12, arm_sz, 2, 2, pole_tint)
+
+    lx = px + dir_to_road_x * 1.25
+    lz = pz + dir_to_road_z * 1.25
+    mb.add_box(lx, 6.24, lz, 0.52, 0.16, 0.38, 2, 2, (0.28, 0.30, 0.34, 1.0))
     uv_lit = [(0.29, 0.04), (0.45, 0.04), (0.45, 0.05), (0.29, 0.05)]
-    hy = 5.90
+    hy = 6.22
     mb.add_quad_uv_exact(
-        (lx - 0.18, hy, lz - 0.14),
-        (lx + 0.18, hy, lz - 0.14),
-        (lx + 0.18, hy, lz + 0.14),
-        (lx - 0.18, hy, lz + 0.14),
+        (lx - 0.20, hy, lz - 0.16),
+        (lx + 0.20, hy, lz - 0.16),
+        (lx + 0.20, hy, lz + 0.16),
+        (lx - 0.20, hy, lz + 0.16),
         (0.0, -1.0, 0.0),
         uv_lit[0], uv_lit[1], uv_lit[2], uv_lit[3],
-        (1.0, 0.95, 0.85, 1.0)
+        (1.0, 0.95, 0.82, 1.0)
     )
 
-def add_road_ribbon(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float, width: float, highway: str, prop_mb: MeshBuilder | None) -> None:
+def add_road_and_curbed_sidewalk(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float, width: float, highway: str, all_road_segs: list[tuple[float, float, float, float, float]], props_collector: dict) -> None:
     dx, dz = x1 - x0, z1 - z0
     seg_len = math.hypot(dx, dz)
     if seg_len < 0.25:
         return
     rx = -dz / seg_len
     rz = dx / seg_len
-    ext = min(0.65, width * 0.15)
+    ext = min(0.70, width * 0.15)
     ux, uz = dx / seg_len, dz / seg_len
     sx0, sz0 = x0 - ux * ext, z0 - uz * ext
     sx1, sz1 = x1 + ux * ext, z1 + uz * ext
@@ -401,17 +411,23 @@ def add_road_ribbon(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float,
         t_col, t_row = 0, 3
         y = 0.05
         has_sidewalk = True
+        sw_w = 2.1
         has_lamps = True
+        has_palms = True
     elif highway in ("secondary", "tertiary", "tertiary_link", "residential", "unclassified"):
         t_col, t_row = 1, 3
         y = 0.04
         has_sidewalk = True
-        has_lamps = highway in ("secondary", "tertiary")
+        sw_w = 1.65
+        has_lamps = highway in ("secondary", "tertiary", "tertiary_link")
+        has_palms = False
     else:
         t_col, t_row = 2, 3
         y = 0.03
         has_sidewalk = False
+        sw_w = 0.0
         has_lamps = False
+        has_palms = False
 
     u0, v0, u1, v1 = tile_uv_box(t_col, t_row)
     steps = max(1, int(math.ceil(seg_len / 6.0)))
@@ -427,38 +443,95 @@ def add_road_ribbon(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float,
         mb.add_quad(p0, p1, p2, p3, (0.0, 1.0, 0.0), u0, v0, u1, v1)
 
     if has_sidewalk:
-        sw_w = 1.6
-        sw_y = 0.14
+        sw_y = 0.20
+        bevel_w = 0.22
         su0, sv0, su1, sv1 = tile_uv_box(3, 2)
+        cu0, cv0, cu1, cv1 = tile_uv_box(3, 1)
+        curb_steps = max(1, int(math.ceil(seg_len / 3.2)))
+
         for side in (-1.0, 1.0):
-            inner_off = side * hw
-            outer_off = side * (hw + sw_w)
+            inner_edge = side * hw
+            top_inner = side * (hw + bevel_w)
+            top_outer = side * (hw + sw_w)
+
+            # Top walking surface of sidewalk
             for s in range(steps):
                 ta = s / steps
                 tb = (s + 1) / steps
                 ax, az = sx0 + (sx1 - sx0) * ta, sz0 + (sz1 - sz0) * ta
                 bx, bz = sx0 + (sx1 - sx0) * tb, sz0 + (sz1 - sz0) * tb
                 if side > 0:
-                    q0 = (ax + rx * inner_off, sw_y, az + rz * inner_off)
-                    q1 = (ax + rx * outer_off, sw_y, az + rz * outer_off)
-                    q2 = (bx + rx * outer_off, sw_y, bz + rz * outer_off)
-                    q3 = (bx + rx * inner_off, sw_y, bz + rz * inner_off)
+                    q0 = (ax + rx * top_inner, sw_y, az + rz * top_inner)
+                    q1 = (ax + rx * top_outer, sw_y, az + rz * top_outer)
+                    q2 = (bx + rx * top_outer, sw_y, bz + rz * top_outer)
+                    q3 = (bx + rx * top_inner, sw_y, bz + rz * top_inner)
                 else:
-                    q0 = (ax + rx * outer_off, sw_y, az + rz * outer_off)
-                    q1 = (ax + rx * inner_off, sw_y, az + rz * inner_off)
-                    q2 = (bx + rx * inner_off, sw_y, bz + rz * inner_off)
-                    q3 = (bx + rx * outer_off, sw_y, bz + rz * outer_off)
+                    q0 = (ax + rx * top_outer, sw_y, az + rz * top_outer)
+                    q1 = (ax + rx * top_inner, sw_y, az + rz * top_inner)
+                    q2 = (bx + rx * top_inner, sw_y, bz + rz * top_inner)
+                    q3 = (bx + rx * top_outer, sw_y, bz + rz * top_outer)
                 mb.add_quad(q0, q1, q2, q3, (0.0, 1.0, 0.0), su0, sv0, su1, sv1)
 
-    if has_lamps and prop_mb is not None and seg_len >= 22.0:
-        lamp_count = max(1, int(seg_len // 52.0))
+            # Painted alternating beveled curb face (walkable!) + outer edge drop
+            for cs in range(curb_steps):
+                ta = cs / curb_steps
+                tb = (cs + 1) / curb_steps
+                ax, az = sx0 + (sx1 - sx0) * ta, sz0 + (sz1 - sz0) * ta
+                bx, bz = sx0 + (sx1 - sx0) * tb, sz0 + (sz1 - sz0) * tb
+                curb_col = (0.94, 0.90, 0.80, 1.0) if (cs % 2 == 0) else (0.24, 0.24, 0.26, 1.0)
+                if side > 0:
+                    b0 = (ax + rx * inner_edge, y, az + rz * inner_edge)
+                    b1 = (bx + rx * inner_edge, y, bz + rz * inner_edge)
+                    t1 = (bx + rx * top_inner, sw_y, bz + rz * top_inner)
+                    t0 = (ax + rx * top_inner, sw_y, az + rz * top_inner)
+                    n_curb = compute_tri_normal(b0, b1, t1)
+                    mb.add_quad(b0, b1, t1, t0, n_curb, cu0, cv0, cu1, cv1, curb_col, curb_col)
+
+                    # Outer edge drop to ground
+                    o0 = (bx + rx * top_outer, 0.0, bz + rz * top_outer)
+                    o1 = (ax + rx * top_outer, 0.0, az + rz * top_outer)
+                    ot1 = (ax + rx * top_outer, sw_y, az + rz * top_outer)
+                    ot0 = (bx + rx * top_outer, sw_y, bz + rz * top_outer)
+                    mb.add_quad(o0, o1, ot1, ot0, (rx, 0.0, rz), cu0, cv0, cu1, cv1, (0.85, 0.82, 0.78, 1.0), (0.85, 0.82, 0.78, 1.0))
+                else:
+                    b0 = (bx + rx * inner_edge, y, bz + rz * inner_edge)
+                    b1 = (ax + rx * inner_edge, y, az + rz * inner_edge)
+                    t1 = (ax + rx * top_inner, sw_y, az + rz * top_inner)
+                    t0 = (bx + rx * top_inner, sw_y, bz + rz * top_inner)
+                    n_curb = compute_tri_normal(b0, b1, t1)
+                    mb.add_quad(b0, b1, t1, t0, n_curb, cu0, cv0, cu1, cv1, curb_col, curb_col)
+
+                    o0 = (ax + rx * top_outer, 0.0, az + rz * top_outer)
+                    o1 = (bx + rx * top_outer, 0.0, bz + rz * top_outer)
+                    ot1 = (bx + rx * top_outer, sw_y, bz + rz * top_outer)
+                    ot0 = (ax + rx * top_outer, sw_y, az + rz * top_outer)
+                    mb.add_quad(o0, o1, ot1, ot0, (-rx, 0.0, -rz), cu0, cv0, cu1, cv1, (0.85, 0.82, 0.78, 1.0), (0.85, 0.82, 0.78, 1.0))
+
+    # Streetlights (clear of intersecting roads)
+    if has_lamps and seg_len >= 20.0:
+        lamp_count = max(1, int(seg_len // 44.0))
         for li in range(lamp_count):
             t_pos = (li + 0.5) / lamp_count
-            lx = x0 + dx * t_pos + rx * (hw + 0.8)
-            lz = z0 + dz * t_pos + rz * (hw + 0.8)
-            add_streetlight(prop_mb, lx, lz, -rx, -rz)
+            side = 1.0 if (li % 2 == 0) else -1.0
+            lx = x0 + dx * t_pos + rx * side * (hw + 0.65)
+            lz = z0 + dz * t_pos + rz * side * (hw + 0.65)
+            if point_clear_of_roads(lx, lz, all_road_segs, 0.35):
+                add_streetlight(mb, lx, lz, -rx * side, -rz * side)
+                if has_palms and li % 2 == 0:
+                    px = x0 + dx * t_pos + rx * (-side) * (hw + sw_w - 0.6)
+                    pz = z0 + dz * t_pos + rz * (-side) * (hw + sw_w - 0.6)
+                    if point_clear_of_roads(px, pz, all_road_segs, 0.8):
+                        props_collector["palms"].append([round(px, 2), 0.20, round(pz, 2), 0.95])
+                        props_collector["planters"].append([round(px, 2), 0.20, round(pz, 2)])
 
-def generate_procedural_fill_buildings(ch: dict, road_segs: list[tuple[float, float, float, float]], existing_polys: list[list[tuple[float, float]]]) -> list[dict]:
+    # Sidewalk bollards near major streets for urban realism
+    if has_palms and seg_len >= 32.0:
+        bx = x0 + dx * 0.25 + rx * (hw + 0.45)
+        bz = z0 + dz * 0.25 + rz * (hw + 0.45)
+        if point_clear_of_roads(bx, bz, all_road_segs, 0.25):
+            props_collector["bollards"].append([round(bx, 2), 0.20, round(bz, 2)])
+
+def generate_procedural_fill_buildings(ch: dict, road_segs: list[tuple[float, float, float, float, float]], existing_polys: list[list[tuple[float, float]]]) -> list[dict]:
     if ch["data_status"] != "ROADS_ONLY_SPARSE":
         return []
     b = ch["bounds"]
@@ -477,9 +550,9 @@ def generate_procedural_fill_buildings(ch: dict, road_segs: list[tuple[float, fl
 
             near_road = False
             too_far = True
-            for ax, az, bx, bz in road_segs:
+            for ax, az, bx, bz, hw in road_segs:
                 dist = point_to_seg_dist(px, pz, ax, az, bx, bz)
-                if dist < 11.5:
+                if dist < (hw + 6.5):
                     near_road = True
                     break
                 if dist < 42.0:
@@ -605,14 +678,13 @@ def export_glb(meshes_dict: dict[str, MeshBuilder], out_path: str) -> None:
         f.write(struct.pack("<II", len(bin_buf), 0x004E4942))
         f.write(bin_buf)
 
-def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
+def build_chunk(ch: dict, out_dir: str, props_collector: dict) -> tuple[int, int]:
     cx, cz = ch["chunk_x"], ch["chunk_z"]
     b = ch["bounds"]
 
     ground_mb = MeshBuilder()
     city_mb = MeshBuilder()
 
-    # 1. Desert terrain (with seamless edge-tapered sand dunes in NO_DATA_EMPTY chunks)
     du0, dv0, du1, dv1 = tile_uv_box(3, 3)
     is_empty = (ch["data_status"] == "NO_DATA_EMPTY")
     grid_n = 8 if is_empty else 4
@@ -643,23 +715,26 @@ def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
             ground_mb.add_tri(p00, p01, p11, n1, (du0, dv0), (du0, dv1), (du1, dv1), c_sand, c_sand, c_sand)
             ground_mb.add_tri(p00, p11, p10, n2, (du0, dv0), (du1, dv1), (du1, dv0), c_sand, c_sand, c_sand)
 
-    # 2. Roads + Sidewalks + Streetlights
-    road_segs: list[tuple[float, float, float, float]] = []
+    # Collect all road segments in this chunk first for intersection safety
+    road_entries = []
+    all_road_segs: list[tuple[float, float, float, float, float]] = []
     for rd in ch["roads"]:
         hw = rd.get("highway", "residential")
-        w = float(rd.get("width_m", 6.0))
+        w = effective_road_width(hw, float(rd.get("width_m", 6.0)))
         for seg in rd.get("segments", []):
             x0, z0 = float(seg[0][0]), float(seg[0][1])
             x1, z1 = float(seg[1][0]), float(seg[1][1])
-            road_segs.append((x0, z0, x1, z1))
-            add_road_ribbon(city_mb, x0, z0, x1, z1, w, hw, city_mb)
+            road_entries.append((x0, z0, x1, z1, w, hw))
+            all_road_segs.append((x0, z0, x1, z1, w * 0.5))
+
+    for x0, z0, x1, z1, w, hw in road_entries:
+        add_road_and_curbed_sidewalk(city_mb, x0, z0, x1, z1, w, hw, all_road_segs, props_collector)
 
     mosque_pts: list[tuple[float, float]] = []
     for lm in ch.get("landmarks", []):
         if lm.get("category") == "place_of_worship":
             mosque_pts.append((float(lm.get("x", 0.0)), float(lm.get("z", 0.0))))
 
-    # 3. Verified OSM Buildings
     clean_polys = []
     osm_count = 0
     for bld in ch["buildings"]:
@@ -668,19 +743,18 @@ def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
             continue
         clean_polys.append(poly)
         osm_count += 1
-        floors, g_col, u_col, tint, is_mosque = infer_building_style_and_floors(bld, poly, road_segs, mosque_pts)
+        floors, g_col, u_col, tint, is_mosque = infer_building_style_and_floors(bld, poly, all_road_segs, mosque_pts)
         b_seed = deterministic_rng_seed(int(bld.get("osm_id", 1)))
         add_building_geometry(city_mb, poly, floors, g_col, u_col, tint, has_awning=(g_col in (0, 1)), is_mosque=is_mosque, seed=b_seed)
 
-    # 4. Procedural Yemeni Fill for Sparse Chunks
-    fill_blds = generate_procedural_fill_buildings(ch, road_segs, clean_polys)
+    fill_blds = generate_procedural_fill_buildings(ch, all_road_segs, clean_polys)
     fill_count = 0
     for fb in fill_blds:
         poly = clean_polygon(fb["polygon"])
         if not poly:
             continue
         fill_count += 1
-        floors, g_col, u_col, tint, is_mosque = infer_building_style_and_floors(fb, poly, road_segs, [])
+        floors, g_col, u_col, tint, _ = infer_building_style_and_floors(fb, poly, all_road_segs, [])
         add_building_geometry(city_mb, poly, floors, g_col, u_col, tint, has_awning=False, is_mosque=False, seed=int(fb["osm_id"]))
 
     meshes = {
@@ -691,20 +765,44 @@ def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
     export_glb(meshes, out_path)
     return osm_count, fill_count
 
+def find_safe_spawn(manifest: dict) -> list[float]:
+    best_dist = 1e9
+    best_pt = [0.0, 0.25, 0.0]
+    for cs in manifest["chunks"]:
+        cx, cz = cs["chunk"]
+        if abs(cx) > 1 or abs(cz) > 1:
+            continue
+        with open(cs["file"], "r", encoding="utf-8") as cf:
+            ch = json.load(cf)
+        for rd in ch["roads"]:
+            for seg in rd["segments"]:
+                mx = 0.5 * (float(seg[0][0]) + float(seg[1][0]))
+                mz = 0.5 * (float(seg[0][1]) + float(seg[1][1]))
+                d = math.hypot(mx, mz)
+                if d < best_dist:
+                    best_dist = d
+                    best_pt = [round(mx, 2), 0.35, round(mz, 2)]
+    return best_pt
+
 def main() -> int:
     with open("maps/processed/marib_manifest.json", "r", encoding="utf-8") as mf:
         manifest = json.load(mf)
     out_dir = "maps/chunks_glb"
     os.makedirs(out_dir, exist_ok=True)
+    props_collector = {"safe_spawn": find_safe_spawn(manifest), "palms": [], "planters": [], "bollards": []}
+
     total_osm = 0
     total_fill = 0
     for cs in manifest["chunks"]:
         with open(cs["file"], "r", encoding="utf-8") as cf:
             ch = json.load(cf)
-        o_cnt, f_cnt = build_chunk(ch, out_dir)
+        o_cnt, f_cnt = build_chunk(ch, out_dir, props_collector)
         total_osm += o_cnt
         total_fill += f_cnt
-    print(f"Built {len(manifest['chunks'])} .glb chunks in {out_dir} | OSM Buildings: {total_osm} | Procedural Fill Buildings: {total_fill}")
+
+    with open("maps/processed/marib_props.json", "w", encoding="utf-8") as pf:
+        json.dump(props_collector, pf)
+    print(f"Built {len(manifest['chunks'])} .glb chunks | OSM: {total_osm} | Fill: {total_fill} | Palms: {len(props_collector['palms'])} | Spawn: {props_collector['safe_spawn']}")
     return 0
 
 if __name__ == "__main__":

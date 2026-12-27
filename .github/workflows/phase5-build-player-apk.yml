@@ -1,0 +1,157 @@
+name: Phase 5 — Build Marib City & Third-Person Player APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-marib-phase5-android:
+    name: Build Upgraded City + Third-Person Player APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 3. Install Tools & Arabic Font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil fonts-noto-core fonts-hosny-amiri fontconfig unzip curl
+          mkdir -p assets/fonts
+          FONT_PATH=$(find /usr/share/fonts -type f \( -iname "NotoSansArabic-Regular.ttf" -o -iname "Amiri-Regular.ttf" \) | head -n 1)
+          if [ -z "$FONT_PATH" ]; then
+            FONT_PATH=$(fc-match -f '%{file}\n' ":lang=ar" | head -n 1)
+          fi
+          test -n "$FONT_PATH" && test -f "$FONT_PATH"
+          cp "$FONT_PATH" assets/fonts/ArabicFont.ttf
+
+      - name: 4. Generate Upgraded Atlas, Props & 256 City Chunks
+        run: |
+          python3 tools/world/generate_marib_atlas.py
+          python3 tools/world/build_marib_chunks_glb.py
+          ls -lh assets/textures/ maps/processed/marib_props.json
+          ls -1 maps/chunks_glb/*.glb | wc -l
+
+      - name: 5. Download Godot 4.8-stable & Export Templates
+        run: |
+          GODOT_VER="4.8-stable"
+          BASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_VER}"
+          mkdir -p /tmp/godot_bin /tmp/tpl_extract
+
+          curl -fSL -o /tmp/godot.zip "${BASE_URL}/Godot_v${GODOT_VER}_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot_bin
+          GODOT_EXE=$(find /tmp/godot_bin -maxdepth 2 -type f -name "Godot_*" | head -n 1)
+          chmod +x "$GODOT_EXE"
+          sudo ln -sf "$GODOT_EXE" /usr/local/bin/godot
+
+          curl -fSL -o /tmp/templates.tpz "${BASE_URL}/Godot_v${GODOT_VER}_export_templates.tpz"
+          unzip -q /tmp/templates.tpz -d /tmp/tpl_extract
+          VER_FOLDER=$(cat /tmp/tpl_extract/templates/version.txt | tr -d '\r\n ')
+          mkdir -p "$HOME/.local/share/godot/export_templates/$VER_FOLDER"
+          mv /tmp/tpl_extract/templates/* "$HOME/.local/share/godot/export_templates/$VER_FOLDER/"
+          rm -rf /tmp/godot.zip /tmp/templates.tpz /tmp/tpl_extract
+
+      - name: 6. Configure Debug Keystore & Godot Android Settings
+        run: |
+          keytool -genkeypair -v \
+            -keystore /tmp/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=MaribOpenWorld,C=YE"
+
+          godot --headless --editor --quit --path . || true
+
+          python3 - << 'EOF'
+          import glob, os, re
+
+          cfg_dir = os.path.expanduser("~/.config/godot")
+          os.makedirs(cfg_dir, exist_ok=True)
+          files = glob.glob(os.path.join(cfg_dir, "editor_settings-*.tres"))
+          if not files:
+              files = [
+                  os.path.join(cfg_dir, "editor_settings-4.tres"),
+                  os.path.join(cfg_dir, "editor_settings-4.8.tres"),
+              ]
+
+          updates = {
+              "export/android/android_sdk_path": os.environ.get("ANDROID_HOME", "/usr/local/lib/android/sdk"),
+              "export/android/java_sdk_path": os.environ["JAVA_HOME"],
+              "export/android/debug_keystore": "/tmp/debug.keystore",
+              "export/android/debug_keystore_user": "androiddebugkey",
+              "export/android/debug_keystore_pass": "android",
+          }
+
+          for fp in files:
+              if os.path.exists(fp):
+                  with open(fp, "r", encoding="utf-8") as f:
+                      content = f.read()
+              else:
+                  content = '[gd_resource type="EditorSettings" format=3]\n\n[resource]\n'
+
+              for k, v in updates.items():
+                  escaped_v = v.replace("\\", "\\\\").replace('"', '\\"')
+                  line = f'{k} = "{escaped_v}"'
+                  pattern = re.compile(rf'^{re.escape(k)}\s*=.*$', re.MULTILINE)
+                  if pattern.search(content):
+                      content = pattern.sub(lambda _: line, content)
+                  else:
+                      if not content.endswith("\n"):
+                          content += "\n"
+                      content += line + "\n"
+
+              with open(fp, "w", encoding="utf-8") as f:
+                  f.write(content)
+          EOF
+
+      - name: 7. Import, Smoke Test & Export Phase 5 APK
+        run: |
+          set -o pipefail
+          mkdir -p build
+          START_SEC=$(date +%s)
+
+          godot --headless --import --path . 2>&1 | tee /tmp/godot_import.log
+          godot --headless --quit --path . 2>&1 | tee /tmp/godot_smoke.log
+          if grep -qE "SCRIPT ERROR|Parse Error" /tmp/godot_import.log /tmp/godot_smoke.log; then
+            echo "Detected GDScript error before export!"
+            exit 1
+          fi
+
+          godot --headless --export-debug "Android" build/MaribWorld_Phase5.apk 2>&1 | tee /tmp/godot_export.log
+          if grep -qE "SCRIPT ERROR|Parse Error" /tmp/godot_export.log; then
+            echo "Detected GDScript error during export!"
+            exit 1
+          fi
+          test -f build/MaribWorld_Phase5.apk
+
+          END_SEC=$(date +%s)
+          ELAPSED=$((END_SEC - START_SEC))
+          echo "=== PHASE 5 BUILD SUMMARY ===" | tee /tmp/p5_summary.txt
+          echo "Duration: ${ELAPSED}s" | tee -a /tmp/p5_summary.txt
+          ls -lh build/MaribWorld_Phase5.apk | tee -a /tmp/p5_summary.txt
+          df -h / | tee -a /tmp/p5_summary.txt
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            {
+              echo "### Marib Open World — Phase 5 Android Build Summary"
+              echo '```text'
+              cat /tmp/p5_summary.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 8. Upload Phase 5 APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaribWorld-Phase5-APK
+          path: build/MaribWorld_Phase5.apk
+          retention-days: 14
