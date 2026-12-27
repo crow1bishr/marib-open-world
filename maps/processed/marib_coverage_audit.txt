@@ -1,0 +1,44 @@
+============================================================
+  MARIB OPEN WORLD — PHASE 3 OSM DATA COMPLETENESS AUDIT
+============================================================
+Origin Anchor: Lat 15.45788, Lon 45.32302 -> Godot (0, 0, 0)
+Projection: UTM Zone 38N (EPSG:32638) | Axis: +X East, -Z North
+Covered Area: 3.2 km x 3.2 km (256 chunks of 200m x 200m)
+
+--- 1. EXTRACTED OSM TOTALS ---
+- Total Road Ways: 247 (Named: 13 / 5.3%)
+- Road Types: {'residential': 145, 'service': 23, 'tertiary': 27, 'trunk_link': 3, 'tertiary_link': 6, 'track': 3, 'unclassified': 15, 'trunk': 5, 'primary_link': 11, 'primary': 7, 'construction': 2}
+- Verified OSM Building Footprints: 1995
+- Buildings with Real Height/Levels Tags: 6 (0.3%)
+- Buildings Missing Height (Will use 2-floor default unless updated): 1989
+- Verified Named POIs / Landmarks in Grid: 71
+- Landuse / Leisure Areas: 13
+
+--- 2. CHUNK COVERAGE BREAKDOWN (256 CHUNKS) ---
+- WELL_MAPPED (Roads + >=5 Buildings): 89 chunks (34.8%)
+- ROADS_ONLY_SPARSE (Roads present, <5 Buildings): 76 chunks (29.7%)
+- BUILDINGS_NO_ROADS: 43 chunks (16.8%)
+- NO_DATA_EMPTY (Unmapped / Desert outskirts): 48 chunks (18.8%)
+
+--- 3. TOP VERIFIED OSM LANDMARKS / POIS (UP TO 20) ---
+  - [city] مأرب @ (0.451m, 0.132m) Chunk [0, 0]
+  - [clinic] مستوصف السلام الأهلى @ (-108.452m, -511.943m) Chunk [-1, -3]
+  - [place_of_worship] Unnamed (place_of_worship) @ (270.488m, -701.625m) Chunk [1, -4]
+  - [parking] Unnamed (parking) @ (496.147m, -660.356m) Chunk [2, -4]
+  - [bank] Unnamed (bank) @ (-120.527m, -523.528m) Chunk [-1, -3]
+  - [named_poi] مصلحة الهجرة والجوازات @ (-1215.439m, -955.319m) Chunk [-7, -5]
+  - [hotel] فندق ميلانو بلازا @ (326.86m, -1026.674m) Chunk [1, -6]
+  - [artwork] الافق لفن الطباعة والتصميم @ (-528.678m, -620.313m) Chunk [-3, -4]
+  - [drinking_water] صافي @ (-534.656m, -621.985m) Chunk [-3, -4]
+  - [hardware] الضياء لتجارة الكهرباء @ (-313.032m, -120.717m) Chunk [-2, -1]
+  - [tyres] محلات اولاد العليمي @ (545.058m, -18.103m) Chunk [2, -1]
+  - [furniture] وليد العليمي للديكورات والموبيليات @ (58.94m, -326.39m) Chunk [0, -2]
+  - [computer] طارق هطيف للتجارة @ (-593.607m, -646.631m) Chunk [-3, -4]
+  - [supermarket] سوبر ماركت الفهد @ (504.377m, -117.225m) Chunk [2, -1]
+  - [place_of_worship] Unnamed (place_of_worship) @ (118.502m, -160.796m) Chunk [0, -1]
+  - [place_of_worship] Unnamed (place_of_worship) @ (-513.743m, -205.877m) Chunk [-3, -2]
+  - [named_poi] شركة إبداع للأستشارات الهندسية والتنمية العقارية @ (-200.214m, 321.37m) Chunk [-2, 1]
+  - [clinic] مركز الحكيمي الطبي @ (-248.227m, -430.546m) Chunk [-2, -3]
+  - [tyres] مركز اولاد العليمي للكفرات والزيوت @ (518.733m, 461.114m) Chunk [2, 2]
+  - [named_poi] سبافون @ (-194.731m, -546.568m) Chunk [-1, -3]
+============================================================
