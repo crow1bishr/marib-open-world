@@ -1,0 +1,49 @@
+name: Phase 3 — Extract & Audit Marib Map
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract-marib-osm:
+    name: Fetch OSM, Convert to Godot Chunks & Render Previews
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Install Python Pillow for Map Previews
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil
+
+      - name: 3. Fetch Marib OSM Data via Overpass API
+        run: python3 tools/osm/fetch_marib_osm.py
+
+      - name: 4. Project UTM 38N, Split 200m Chunks & Audit Coverage
+        run: python3 tools/osm/process_marib_map.py
+
+      - name: 5. Render Top-Down Verification PNGs
+        run: python3 tools/osm/render_map_preview.py
+
+      - name: 6. Publish Audit Summary
+        run: |
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            {
+              echo "### Marib Open World — Phase 3 Map Coverage Audit"
+              echo '```text'
+              cat maps/processed/marib_coverage_audit.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 7. Upload Map Data Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marib-phase3-map-bundle
+          path: maps/
+          retention-days: 14
