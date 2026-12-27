@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
 Build 256 Binary glTF 2.0 (.glb) chunks from processed Marib OSM JSON files:
-  - Detailed multi-story Yemeni buildings (ground shopfronts/plinths, tiled floor bays,
-    roof slabs, parapet rims, rooftop water tank/stairwell boxes, corner awnings)
-  - Ear-clipping triangulation for concave OSM polygons (with bbox fallback)
-  - Procedural_Yemeni_Fill buildings in sparse chunks respecting 9m road setback
-  - 3D asphalt/unpaved road ribbons + raised 0.14m sidewalks
-  - 200m x 200m desert base terrain tile per chunk
+  - Detailed multi-story Yemeni buildings + rooftop parapets & tanks
+  - Verified Mosque dome & minaret geometry where OSM marks building=mosque or place_of_worship
+  - Procedural_Yemeni_Fill buildings in sparse chunks respecting road setback
+  - 3D asphalt/unpaved road ribbons + raised sidewalks + streetlights (lit at night)
+  - Desert base terrain with seamless edge-tapered sand dunes in empty outer chunks
   - Godot '-col' node suffixes for automatic StaticBody3D trimesh collision on import
-  - External material placeholder (zero duplicated PNG textures inside .glb files)
 """
 import hashlib
 import json
@@ -18,7 +16,7 @@ import struct
 import sys
 
 CELL = 0.25
-PAD = 0.012  # UV margin inside each 512x512 cell to prevent atlas mipmap bleeding
+PAD = 0.012
 
 def tile_uv_box(col: int, row: int) -> tuple[float, float, float, float]:
     u0 = col * CELL + PAD
@@ -30,6 +28,17 @@ def tile_uv_box(col: int, row: int) -> tuple[float, float, float, float]:
 def deterministic_rng_seed(val: int) -> int:
     h = hashlib.md5(str(val).encode("utf-8")).hexdigest()
     return int(h[:8], 16)
+
+def compute_tri_normal(p0, p1, p2) -> tuple[float, float, float]:
+    ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+    bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+    nx = ay * bz - az * by
+    ny = az * bx - ax * bz
+    nz = ax * by - ay * bx
+    ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if ln < 1e-8:
+        return (0.0, 1.0, 0.0)
+    return (nx / ln, ny / ln, nz / ln)
 
 class MeshBuilder:
     def __init__(self) -> None:
@@ -48,7 +57,6 @@ class MeshBuilder:
         self.indices.extend([base, base + 1, base + 2])
 
     def add_quad(self, p0, p1, p2, p3, n, u0, v0, u1, v1, c_bot=(1, 1, 1, 1), c_top=(1, 1, 1, 1)) -> None:
-        # CCW winding: (p0, p1, p2) & (p0, p2, p3)
         base = len(self.positions)
         self.positions.extend([p0, p1, p2, p3])
         self.normals.extend([n, n, n, n])
@@ -56,16 +64,48 @@ class MeshBuilder:
         self.colors.extend([c_bot, c_bot, c_top, c_top])
         self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3])
 
+    def add_quad_uv_exact(self, p0, p1, p2, p3, n, uv0, uv1, uv2, uv3, c=(1, 1, 1, 1)) -> None:
+        base = len(self.positions)
+        self.positions.extend([p0, p1, p2, p3])
+        self.normals.extend([n, n, n, n])
+        self.uvs.extend([uv0, uv1, uv2, uv3])
+        self.colors.extend([c, c, c, c])
+        self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3])
+
     def add_box(self, cx: float, y_bot: float, cz: float, sx: float, sy: float, sz: float, tile_col: int, tile_row: int, tint=(1.0, 1.0, 1.0, 1.0)) -> None:
         hx, hz = sx * 0.5, sz * 0.5
         y_top = y_bot + sy
         u0, v0, u1, v1 = tile_uv_box(tile_col, tile_row)
-        # Front (-Z), Back (+Z), Right (+X), Left (-X), Top (+Y)
         self.add_quad((cx + hx, y_bot, cz - hz), (cx - hx, y_bot, cz - hz), (cx - hx, y_top, cz - hz), (cx + hx, y_top, cz - hz), (0, 0, -1), u0, v0, u1, v1, tint, tint)
         self.add_quad((cx - hx, y_bot, cz + hz), (cx + hx, y_bot, cz + hz), (cx + hx, y_top, cz + hz), (cx - hx, y_top, cz + hz), (0, 0, 1), u0, v0, u1, v1, tint, tint)
         self.add_quad((cx + hx, y_bot, cz + hz), (cx + hx, y_bot, cz - hz), (cx + hx, y_top, cz - hz), (cx + hx, y_top, cz + hz), (1, 0, 0), u0, v0, u1, v1, tint, tint)
         self.add_quad((cx - hx, y_bot, cz - hz), (cx - hx, y_bot, cz + hz), (cx - hx, y_top, cz + hz), (cx - hx, y_top, cz - hz), (-1, 0, 0), u0, v0, u1, v1, tint, tint)
         self.add_quad((cx - hx, y_top, cz + hz), (cx + hx, y_top, cz + hz), (cx + hx, y_top, cz - hz), (cx - hx, y_top, cz - hz), (0, 1, 0), u0, v0, u1, v1, tint, tint)
+
+    def add_dome(self, cx: float, y_base: float, cz: float, radius: float, height: float, tile_col: int, tile_row: int, tint=(1.0, 0.98, 0.94, 1.0)) -> None:
+        u0, v0, u1, v1 = tile_uv_box(tile_col, tile_row)
+        um, vm = (u0 + u1) * 0.5, (v0 + v1) * 0.5
+        segs = 8
+        rings = 3
+        for r in range(rings):
+            t0 = (r / rings) * (math.pi * 0.5)
+            t1 = ((r + 1) / rings) * (math.pi * 0.5)
+            rad0, y0 = math.cos(t0) * radius, y_base + math.sin(t0) * height
+            rad1, y1 = math.cos(t1) * radius, y_base + math.sin(t1) * height
+            for s in range(segs):
+                a0 = (s / segs) * math.tau
+                a1 = ((s + 1) / segs) * math.tau
+                p0 = (cx + math.cos(a0) * rad0, y0, cz + math.sin(a0) * rad0)
+                p1 = (cx + math.cos(a1) * rad0, y0, cz + math.sin(a1) * rad0)
+                p2 = (cx + math.cos(a1) * rad1, y1, cz + math.sin(a1) * rad1)
+                p3 = (cx + math.cos(a0) * rad1, y1, cz + math.sin(a0) * rad1)
+                if r == rings - 1:
+                    peak = (cx, y_base + height, cz)
+                    n = compute_tri_normal(p1, p0, peak)
+                    self.add_tri(p1, p0, peak, n, (u0, v1), (u1, v1), (um, v0), tint, tint, tint)
+                else:
+                    n = compute_tri_normal(p1, p0, p3)
+                    self.add_quad(p1, p0, p3, p2, n, u0, v0, u1, v1, tint, tint)
 
 def clean_polygon(pts: list[list[float]]) -> list[tuple[float, float]]:
     if len(pts) < 3:
@@ -80,7 +120,6 @@ def clean_polygon(pts: list[list[float]]) -> list[tuple[float, float]]:
     if len(cleaned) < 3:
         return []
 
-    # Remove near-collinear consecutive points
     simplified = []
     n = len(cleaned)
     for i in range(n):
@@ -93,16 +132,15 @@ def clean_polygon(pts: list[list[float]]) -> list[tuple[float, float]]:
     if len(simplified) >= 3:
         cleaned = simplified
 
-    # Compute signed area in (x, z). Negative area => +Y normal in Godot right-handed coords!
     area2 = 0.0
     for i in range(len(cleaned)):
         x0, z0 = cleaned[i]
         x1, z1 = cleaned[(i + 1) % len(cleaned)]
         area2 += x0 * z1 - x1 * z0
-    if abs(area2) < 4.0:  # < 2.0 m^2
+    if abs(area2) < 4.0:
         return []
     if area2 > 0:
-        cleaned.reverse()  # Force negative area so roof normals face +Y and walls face outward
+        cleaned.reverse()
     return cleaned
 
 def point_in_tri_xz(p, a, b, c) -> bool:
@@ -130,7 +168,6 @@ def ear_clip_triangulate(poly: list[tuple[float, float]]) -> list[tuple[tuple[fl
             a = verts[(i - 1) % n]
             b = verts[i]
             c = verts[(i + 1) % n]
-            # Negative cross corresponds to convex vertex under our negative-area winding
             cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
             if cross >= -1e-7:
                 continue
@@ -153,7 +190,6 @@ def ear_clip_triangulate(poly: list[tuple[float, float]]) -> list[tuple[tuple[fl
         tris.append((verts[0], verts[1], verts[2]))
         return tris
 
-    # Fallback clean bounding rectangle if polygon was malformed/self-intersecting
     xs = [p[0] for p in poly]
     zs = [p[1] for p in poly]
     x0, x1 = min(xs), max(xs)
@@ -168,7 +204,13 @@ def point_to_seg_dist(px: float, pz: float, ax: float, az: float, bx: float, bz:
     t = max(0.0, min(1.0, ((px - ax) * vx + (pz - az) * vz) / len2))
     return math.hypot(px - (ax + t * vx), pz - (az + t * vz))
 
-def infer_building_style_and_floors(bld: dict, poly: list[tuple[float, float]], road_segs: list[tuple[float, float, float, float]]) -> tuple[int, int, int, tuple[float, float, float, float]]:
+def point_in_any_tri(pt, tris) -> bool:
+    for a, b, c in tris:
+        if point_in_tri_xz(pt, a, b, c):
+            return True
+    return False
+
+def infer_building_style_and_floors(bld: dict, poly: list[tuple[float, float]], road_segs: list[tuple[float, float, float, float]], mosque_pts: list[tuple[float, float]]) -> tuple[int, int, int, tuple[float, float, float, float], bool]:
     xs = [p[0] for p in poly]
     zs = [p[1] for p in poly]
     area = abs(sum(poly[i][0] * poly[(i + 1) % len(poly)][1] - poly[(i + 1) % len(poly)][0] * poly[i][1] for i in range(len(poly)))) * 0.5
@@ -180,32 +222,41 @@ def infer_building_style_and_floors(bld: dict, poly: list[tuple[float, float]], 
         if d < min_rd_dist:
             min_rd_dist = d
 
+    b_type = bld.get("building", "yes")
+    is_mosque = (b_type == "mosque")
+    if not is_mosque:
+        for mx, mz in mosque_pts:
+            if math.hypot(cx - mx, cz - mz) < 18.0:
+                is_mosque = True
+                break
+
     seed = deterministic_rng_seed(int(bld.get("osm_id", 1)))
     h_src = bld.get("height_source", "estimated_default_2floors")
     if h_src in ("osm_height_tag", "osm_levels_tag"):
         floors = max(1, min(6, int(round(bld["height_m"] / 3.2))))
+    elif is_mosque:
+        floors = 2
     else:
         if area < 45.0:
             floors = 1
         elif area < 140.0:
-            floors = 1 + (seed % 2)  # 1-2 floors
+            floors = 1 + (seed % 2)
         elif area < 380.0:
-            floors = 2 + (seed % 2)  # 2-3 floors
+            floors = 2 + (seed % 2)
         else:
-            floors = 2 + (seed % 3)  # 2-4 floors
+            floors = 2 + (seed % 3)
         if min_rd_dist < 18.0 and floors < 3 and area >= 80.0:
             floors += 1
 
-    b_type = bld.get("building", "yes")
     is_commercial = (min_rd_dist < 22.0) or b_type in ("commercial", "retail", "shop", "hotel", "office")
-    if b_type == "mosque":
+    if is_mosque:
         ground_tile = (3, 0)
-        upper_tile = (1, 1)
+        upper_tile = (3, 0)
     elif is_commercial:
-        ground_tile = (seed % 2, 0)  # Shopfront A or B
+        ground_tile = (seed % 2, 0)
         upper_tile = (seed % 3, 1)
     else:
-        ground_tile = (2, 0)  # Residential stone ground
+        ground_tile = (2, 0)
         upper_tile = (seed % 3, 1)
 
     tints = [
@@ -214,15 +265,14 @@ def infer_building_style_and_floors(bld: dict, poly: list[tuple[float, float]], 
         (1.00, 0.93, 0.85, 1.0),
         (0.90, 0.86, 0.80, 1.0),
     ]
-    tint = tints[(seed >> 4) % len(tints)]
-    return floors, ground_tile[0], upper_tile[0], tint
+    tint = (1.0, 0.99, 0.95, 1.0) if is_mosque else tints[(seed >> 4) % len(tints)]
+    return floors, ground_tile[0], upper_tile[0], tint, is_mosque
 
-def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floors: int, ground_col: int, upper_col: int, tint: tuple[float, float, float, float], has_awning: bool, seed: int) -> None:
+def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floors: int, ground_col: int, upper_col: int, tint: tuple[float, float, float, float], has_awning: bool, is_mosque: bool, seed: int) -> None:
     floor_h = 3.2
     parapet_h = 0.65
     total_h = floors * floor_h
 
-    # Walls per floor
     n = len(poly)
     for f in range(floors):
         yb = f * floor_h
@@ -239,11 +289,7 @@ def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floo
                 continue
             nx = -(z1 - z0) / seg_len
             nz = (x1 - x0) / seg_len
-            # Outward normal under negative-area winding: check (z1-z0, -(x1-x0)) vs (-(z1-z0), x1-x0)
-            # Wait: for p0(0,0)->p1(0,1): dx=0, dz=1 => (dz, -dx)=(1,0) inward; (-dz, dx)=(-1,0) outward!
-            # So outward normal IS (-dz, dx)/len! Verified!
 
-            # Use solid plaster tile (3, 1) for narrow segments (<2.2m) so windows don't squish
             if seg_len < 2.2:
                 u0, v0, u1, v1 = tile_uv_box(3, 1)
                 mb.add_quad((x0, yb, z0), (x1, yb, z1), (x1, yt, z1), (x0, yt, z0), (nx, 0.0, nz), u0, v0, u1, v1, ao_bot, c_top)
@@ -257,8 +303,7 @@ def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floo
                     bx1, bz1 = x0 + (x1 - x0) * t_b, z0 + (z1 - z0) * t_b
                     mb.add_quad((bx0, yb, bz0), (bx1, yb, bz1), (bx1, yt, bz1), (bx0, yt, bz0), (nx, 0.0, nz), u0, v0, u1, v1, ao_bot, c_top)
 
-            # Optional shopfront awning on ground floor longest street-facing side
-            if f == 0 and has_awning and i == 0 and seg_len >= 4.0:
+            if f == 0 and has_awning and not is_mosque and i == 0 and seg_len >= 4.0:
                 aw_d = 0.85
                 aw_y0 = 2.95
                 aw_y1 = 2.65
@@ -269,7 +314,6 @@ def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floo
                 p3 = (x0 + nx * aw_d, aw_y1, z0 + nz * aw_d)
                 mb.add_quad(p3, p2, p1, p0, (nx * 0.35, 0.94, nz * 0.35), au0, av0, au1, av1, tint, tint)
 
-    # Parapet rim around roof
     pu0, pv0, pu1, pv1 = tile_uv_box(3, 1)
     for i in range(n):
         x0, z0 = poly[i]
@@ -280,10 +324,8 @@ def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floo
         nx = -(z1 - z0) / seg_len
         nz = (x1 - x0) / seg_len
         mb.add_quad((x0, total_h, z0), (x1, total_h, z1), (x1, total_h + parapet_h, z1), (x0, total_h + parapet_h, z0), (nx, 0.0, nz), pu0, pv0, pu1, pv1, tint, tint)
-        # Inner face of parapet so looking down onto roofs looks crisp
         mb.add_quad((x1, total_h + 0.1, z1), (x0, total_h + 0.1, z0), (x0, total_h + parapet_h, z0), (x1, total_h + parapet_h, z1), (-nx, 0.0, -nz), pu0, pv0, pu1, pv1, tint, tint)
 
-    # Flat roof slab via Ear-Clipping
     ru0, rv0, ru1, rv1 = tile_uv_box(0, 2)
     xs = [p[0] for p in poly]
     zs = [p[1] for p in poly]
@@ -299,32 +341,56 @@ def add_building_geometry(mb: MeshBuilder, poly: list[tuple[float, float]], floo
         uvc = (ru0 + ((c[0] - min_x) / span_x) * (ru1 - ru0), rv0 + ((c[1] - min_z) / span_z) * (rv1 - rv0))
         mb.add_tri((a[0], roof_y, a[1]), (b[0], roof_y, b[1]), (c[0], roof_y, c[1]), (0.0, 1.0, 0.0), uva, uvb, uvc, tint, tint, tint)
 
-    # Rooftop water tank / stairwell box on larger buildings
-    if span_x > 6.0 and span_z > 6.0:
-        rcx = sum(xs) / len(xs)
-        rcz = sum(zs) / len(zs)
-        if point_in_any_tri((rcx, rcz), tris):
-            if floors >= 2:
-                mb.add_box(rcx, roof_y, rcz, min(3.2, span_x * 0.25), 2.1, min(3.2, span_z * 0.25), 3, 1, tint)
-            tank_dx = 1.6 if (seed % 2 == 0) else -1.6
-            if point_in_any_tri((rcx + tank_dx, rcz), tris):
-                mb.add_box(rcx + tank_dx, roof_y, rcz, 1.1, 1.35, 1.1, 2, 2, (0.95, 0.97, 1.0, 1.0))
+    rcx = sum(xs) / len(xs)
+    rcz = sum(zs) / len(zs)
+    if is_mosque and point_in_any_tri((rcx, rcz), tris):
+        dome_r = max(1.8, min(4.2, min(span_x, span_z) * 0.28))
+        mb.add_dome(rcx, roof_y, rcz, dome_r, dome_r * 0.95, 3, 0, (0.98, 0.95, 0.85, 1.0))
+        mx, mz = poly[0][0], poly[0][1]
+        mb.add_box(mx, 0.0, mz, 2.0, total_h + 8.5, 2.0, 3, 0, tint)
+        mb.add_dome(mx, total_h + 8.5, mz, 1.05, 1.8, 3, 0, (0.98, 0.95, 0.85, 1.0))
+    elif span_x > 6.0 and span_z > 6.0 and point_in_any_tri((rcx, rcz), tris):
+        if floors >= 2:
+            mb.add_box(rcx, roof_y, rcz, min(3.2, span_x * 0.25), 2.1, min(3.2, span_z * 0.25), 3, 1, tint)
+        tank_dx = 1.6 if (seed % 2 == 0) else -1.6
+        if point_in_any_tri((rcx + tank_dx, rcz), tris):
+            mb.add_box(rcx + tank_dx, roof_y, rcz, 1.1, 1.35, 1.1, 2, 2, (0.95, 0.97, 1.0, 1.0))
 
-def point_in_any_tri(pt, tris) -> bool:
-    for a, b, c in tris:
-        if point_in_tri_xz(pt, a, b, c):
-            return True
-    return False
+def add_streetlight(mb: MeshBuilder, px: float, pz: float, dir_to_road_x: float, dir_to_road_z: float) -> None:
+    # Pole (metallic grey from water tank/metal tile)
+    pole_tint = (0.45, 0.48, 0.52, 1.0)
+    mb.add_box(px, 0.0, pz, 0.16, 6.2, 0.16, 2, 2, pole_tint)
+    # Arm reaching over road
+    arm_cx = px + dir_to_road_x * 0.65
+    arm_cz = pz + dir_to_road_z * 0.65
+    arm_sx = 1.35 if abs(dir_to_road_x) > abs(dir_to_road_z) else 0.14
+    arm_sz = 1.35 if abs(dir_to_road_z) >= abs(dir_to_road_x) else 0.14
+    mb.add_box(arm_cx, 6.05, arm_cz, arm_sx, 0.12, arm_sz, 2, 2, pole_tint)
+    # Lamp head (bottom face UV inside glowing sign rectangle of tile (1, 0)!)
+    lx = px + dir_to_road_x * 1.15
+    lz = pz + dir_to_road_z * 1.15
+    mb.add_box(lx, 5.92, lz, 0.46, 0.16, 0.34, 2, 2, (0.30, 0.32, 0.35, 1.0))
+    # Glowing bulb face pointing down (-Y) mapped to warm amber lit patch of cell (1,0)
+    # Cell (1,0) is u=[0.25..0.50], v=[0.0..0.25]; warm sign rectangle is roughly u=[0.28..0.47], v=[0.04..0.05]
+    uv_lit = [(0.29, 0.04), (0.45, 0.04), (0.45, 0.05), (0.29, 0.05)]
+    hy = 5.90
+    mb.add_quad_uv_exact(
+        (lx - 0.18, hy, lz - 0.14),
+        (lx + 0.18, hy, lz - 0.14),
+        (lx + 0.18, hy, lz + 0.14),
+        (lx - 0.18, hy, lz + 0.14),
+        (0.0, -1.0, 0.0),
+        uv_lit[0], uv_lit[1], uv_lit[2], uv_lit[3],
+        (1.0, 0.95, 0.85, 1.0)
+    )
 
-def add_road_ribbon(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float, width: float, highway: str) -> None:
+def add_road_ribbon(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float, width: float, highway: str, prop_mb: MeshBuilder | None) -> None:
     dx, dz = x1 - x0, z1 - z0
     seg_len = math.hypot(dx, dz)
     if seg_len < 0.25:
         return
-    # Right vector perpendicular to segment direction (dx, dz) in XZ
     rx = -dz / seg_len
     rz = dx / seg_len
-    # Extend slightly by 0.6m at both ends so segments overlap cleanly at bends without triangle gaps
     ext = min(0.65, width * 0.15)
     ux, uz = dx / seg_len, dz / seg_len
     sx0, sz0 = x0 - ux * ext, z0 - uz * ext
@@ -335,14 +401,17 @@ def add_road_ribbon(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float,
         t_col, t_row = 0, 3
         y = 0.05
         has_sidewalk = True
+        has_lamps = True
     elif highway in ("secondary", "tertiary", "tertiary_link", "residential", "unclassified"):
         t_col, t_row = 1, 3
         y = 0.04
         has_sidewalk = True
+        has_lamps = highway in ("secondary", "tertiary")
     else:
         t_col, t_row = 2, 3
         y = 0.03
         has_sidewalk = False
+        has_lamps = False
 
     u0, v0, u1, v1 = tile_uv_box(t_col, t_row)
     steps = max(1, int(math.ceil(seg_len / 6.0)))
@@ -381,6 +450,14 @@ def add_road_ribbon(mb: MeshBuilder, x0: float, z0: float, x1: float, z1: float,
                     q3 = (bx + rx * outer_off, sw_y, bz + rz * outer_off)
                 mb.add_quad(q0, q1, q2, q3, (0.0, 1.0, 0.0), su0, sv0, su1, sv1)
 
+    if has_lamps and prop_mb is not None and seg_len >= 22.0:
+        lamp_count = max(1, int(seg_len // 52.0))
+        for li in range(lamp_count):
+            t_pos = (li + 0.5) / lamp_count
+            lx = x0 + dx * t_pos + rx * (hw + 0.8)
+            lz = z0 + dz * t_pos + rz * (hw + 0.8)
+            add_streetlight(prop_mb, lx, lz, -rx, -rz)
+
 def generate_procedural_fill_buildings(ch: dict, road_segs: list[tuple[float, float, float, float]], existing_polys: list[list[tuple[float, float]]]) -> list[dict]:
     if ch["data_status"] != "ROADS_ONLY_SPARSE":
         return []
@@ -388,13 +465,11 @@ def generate_procedural_fill_buildings(ch: dict, road_segs: list[tuple[float, fl
     cx, cz = ch["chunk_x"], ch["chunk_z"]
     seed = deterministic_rng_seed(cx * 73856093 ^ cz * 19349663)
     fill_list = []
-
-    # Candidate 4x4 subgrid inside chunk (every 45m), spawning buildings safely >= 10m from roads
     for gx in range(4):
         for gz in range(4):
             sub_seed = (seed + gx * 31 + gz * 97) & 0xFFFFFFFF
             if (sub_seed % 10) < 4:
-                continue  # Keep open yards and sandy spaces
+                continue
             px = b["min_x"] + 25.0 + gx * 45.0 + ((sub_seed % 9) - 4)
             pz = b["min_z"] + 25.0 + gz * 45.0 + (((sub_seed >> 4) % 9) - 4)
             w = 9.0 + (sub_seed % 7)
@@ -537,22 +612,38 @@ def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
     ground_mb = MeshBuilder()
     city_mb = MeshBuilder()
 
-    # 1. 200m x 200m desert base terrain tile (subdivided 4x4 with subtle desert sand undulations in empty chunks)
+    # 1. Desert terrain (with seamless edge-tapered sand dunes in NO_DATA_EMPTY chunks)
     du0, dv0, du1, dv1 = tile_uv_box(3, 3)
-    step = 50.0
     is_empty = (ch["data_status"] == "NO_DATA_EMPTY")
-    for ix in range(4):
-        for iz in range(4):
-            x0 = b["min_x"] + ix * step
-            x1 = x0 + step
-            z0 = b["min_z"] + iz * step
-            z1 = z0 + step
-            y_base = 0.0
-            # Keep terrain strictly flat where roads/buildings exist; subtle micro-mounds on empty desert edge
-            c_sand = (1.0, 0.98, 0.95, 1.0) if not is_empty else (0.96, 0.93, 0.88, 1.0)
-            ground_mb.add_quad((x0, y_base, z0), (x0, y_base, z1), (x1, y_base, z1), (x1, y_base, z0), (0.0, 1.0, 0.0), du0, dv0, du1, dv1, c_sand, c_sand)
+    grid_n = 8 if is_empty else 4
+    step = 200.0 / grid_n
+    seed = deterministic_rng_seed(cx * 31337 ^ cz * 9191)
+    amp = 1.8 + (seed % 18) * 0.1 if is_empty else 0.0
 
-    # 2. Roads + Sidewalks
+    def dune_y(ix: int, iz: int) -> float:
+        if not is_empty:
+            return 0.0
+        u = ix / grid_n
+        v = iz / grid_n
+        taper = math.sin(math.pi * u) * math.sin(math.pi * v)
+        wave = 0.6 + 0.4 * math.sin(u * math.pi * 2.0 + (seed % 7)) * math.cos(v * math.pi * 2.0)
+        return round(amp * taper * wave, 3)
+
+    for ix in range(grid_n):
+        for iz in range(grid_n):
+            x0, x1 = b["min_x"] + ix * step, b["min_x"] + (ix + 1) * step
+            z0, z1 = b["min_z"] + iz * step, b["min_z"] + (iz + 1) * step
+            p00 = (x0, dune_y(ix, iz), z0)
+            p01 = (x0, dune_y(ix, iz + 1), z1)
+            p11 = (x1, dune_y(ix + 1, iz + 1), z1)
+            p10 = (x1, dune_y(ix + 1, iz), z0)
+            n1 = compute_tri_normal(p00, p01, p11)
+            n2 = compute_tri_normal(p00, p11, p10)
+            c_sand = (1.0, 0.98, 0.95, 1.0) if not is_empty else (0.96, 0.92, 0.86, 1.0)
+            ground_mb.add_tri(p00, p01, p11, n1, (du0, dv0), (du0, dv1), (du1, dv1), c_sand, c_sand, c_sand)
+            ground_mb.add_tri(p00, p11, p10, n2, (du0, dv0), (du1, dv1), (du1, dv0), c_sand, c_sand, c_sand)
+
+    # 2. Roads + Sidewalks + Streetlights
     road_segs: list[tuple[float, float, float, float]] = []
     for rd in ch["roads"]:
         hw = rd.get("highway", "residential")
@@ -561,7 +652,12 @@ def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
             x0, z0 = float(seg[0][0]), float(seg[0][1])
             x1, z1 = float(seg[1][0]), float(seg[1][1])
             road_segs.append((x0, z0, x1, z1))
-            add_road_ribbon(city_mb, x0, z0, x1, z1, w, hw)
+            add_road_ribbon(city_mb, x0, z0, x1, z1, w, hw, city_mb)
+
+    mosque_pts: list[tuple[float, float]] = []
+    for lm in ch.get("landmarks", []):
+        if lm.get("category") == "place_of_worship":
+            mosque_pts.append((float(lm.get("x", 0.0)), float(lm.get("z", 0.0))))
 
     # 3. Verified OSM Buildings
     clean_polys = []
@@ -572,9 +668,9 @@ def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
             continue
         clean_polys.append(poly)
         osm_count += 1
-        floors, g_col, u_col, tint = infer_building_style_and_floors(bld, poly, road_segs)
-        seed = deterministic_rng_seed(int(bld.get("osm_id", 1)))
-        add_building_geometry(city_mb, poly, floors, g_col, u_col, tint, has_awning=(g_col in (0, 1)), seed=seed)
+        floors, g_col, u_col, tint, is_mosque = infer_building_style_and_floors(bld, poly, road_segs, mosque_pts)
+        b_seed = deterministic_rng_seed(int(bld.get("osm_id", 1)))
+        add_building_geometry(city_mb, poly, floors, g_col, u_col, tint, has_awning=(g_col in (0, 1)), is_mosque=is_mosque, seed=b_seed)
 
     # 4. Procedural Yemeni Fill for Sparse Chunks
     fill_blds = generate_procedural_fill_buildings(ch, road_segs, clean_polys)
@@ -584,10 +680,9 @@ def build_chunk(ch: dict, out_dir: str) -> tuple[int, int]:
         if not poly:
             continue
         fill_count += 1
-        floors, g_col, u_col, tint = infer_building_style_and_floors(fb, poly, road_segs)
-        add_building_geometry(city_mb, poly, floors, g_col, u_col, tint, has_awning=False, seed=int(fb["osm_id"]))
+        floors, g_col, u_col, tint, is_mosque = infer_building_style_and_floors(fb, poly, road_segs, [])
+        add_building_geometry(city_mb, poly, floors, g_col, u_col, tint, has_awning=False, is_mosque=False, seed=int(fb["osm_id"]))
 
-    # Godot automatically generates StaticBody3D trimesh collision for nodes suffixed with '-col'
     meshes = {
         "DesertGround-col": ground_mb,
         "CityArchitecture-col": city_mb,

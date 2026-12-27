@@ -1,14 +1,14 @@
 extends Node3D
 
 const CHUNK_SIZE: float = 200.0
-const RING_FULL_RADIUS: int = 1   # 3x3 around player (collisions + landmarks)
-const RING_LOD_RADIUS: int = 2    # 5x5 outer visual ring (no collisions/shadows)
+const RING_FULL_RADIUS: int = 1
+const RING_LOD_RADIUS: int = 2
 
-var _chunk_meta: Dictionary = {}        # Vector2i -> Dictionary
-var _chunk_landmarks: Dictionary = {}   # Vector2i -> Array
-var _loaded_nodes: Dictionary = {}      # Vector2i -> Node3D
-var _pending_loads: Dictionary = {}     # Vector2i -> String (resource path)
-var _chunk_ring_state: Dictionary = {}  # Vector2i -> int (0 or 1)
+var _chunk_meta: Dictionary = {}
+var _chunk_landmarks: Dictionary = {}
+var _loaded_nodes: Dictionary = {}
+var _pending_loads: Dictionary = {}
+var _chunk_ring_state: Dictionary = {}
 
 var _shared_mat: StandardMaterial3D = null
 var _ar_font: Font = null
@@ -63,7 +63,6 @@ func _refresh_desired_chunks() -> void:
 			var ring: int = 0 if (abs(dx) <= RING_FULL_RADIUS and abs(dz) <= RING_FULL_RADIUS) else 1
 			desired[key] = ring
 
-	# Unload distant chunks
 	var to_unload: Array[Vector2i] = []
 	for key_var in _loaded_nodes.keys():
 		var key: Vector2i = key_var
@@ -76,7 +75,6 @@ func _refresh_desired_chunks() -> void:
 		_loaded_nodes.erase(key)
 		_chunk_ring_state.erase(key)
 
-	# Cancel out-of-range pending loads
 	var cancel_pending: Array[Vector2i] = []
 	for key_var in _pending_loads.keys():
 		var key: Vector2i = key_var
@@ -85,7 +83,6 @@ func _refresh_desired_chunks() -> void:
 	for key in cancel_pending:
 		_pending_loads.erase(key)
 
-	# Request missing chunks (closest first)
 	var keys_sorted: Array = desired.keys()
 	keys_sorted.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
 		return a.distance_squared_to(_current_center) < b.distance_squared_to(_current_center)
@@ -173,8 +170,8 @@ func _spawn_landmarks_for_chunk(chunk_node: Node3D, key: Vector2i) -> void:
 	var lms: Array = _chunk_landmarks[key]
 	var count: int = 0
 	for item in lms:
-		if count >= 6:
-			break  # Keep street labels uncluttered
+		if count >= 5:
+			break
 		var lm: Dictionary = item
 		var nm: String = str(lm.get("name", ""))
 		if nm.is_empty() or nm.begins_with("Unnamed"):
@@ -183,15 +180,16 @@ func _spawn_landmarks_for_chunk(chunk_node: Node3D, key: Vector2i) -> void:
 		lbl.text = nm
 		lbl.text_direction = TextServer.DIRECTION_RTL
 		lbl.language = "ar"
-		lbl.font_size = 42
-		lbl.pixel_size = 0.045
+		lbl.font_size = 38
+		lbl.pixel_size = 0.032
 		lbl.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 		lbl.modulate = Color(1.0, 0.94, 0.72)
 		lbl.outline_modulate = Color(0.12, 0.08, 0.04)
-		lbl.outline_size = 10
-		lbl.no_depth_test = false
+		lbl.outline_size = 9
+		lbl.visibility_range_end = 135.0
+		lbl.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 		if _ar_font != null:
 			lbl.font = _ar_font
-		lbl.position = Vector3(float(lm.get("x", 0.0)), 12.5, float(lm.get("z", 0.0)))
+		lbl.position = Vector3(float(lm.get("x", 0.0)), 14.5, float(lm.get("z", 0.0)))
 		lm_root.add_child(lbl)
 		count += 1

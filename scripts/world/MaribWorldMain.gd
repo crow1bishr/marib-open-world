@@ -73,7 +73,6 @@ func _ready() -> void:
 	_hud.next_landmark_pressed.connect(_on_next_landmark)
 	_hud.jump_pressed.connect(_on_jump_or_ascend)
 
-	# Force initial chunk load around origin immediately
 	_streamer.update_player_position(_explorer.global_position)
 	print("MaribWorld initialized: chunks=%d landmarks=%d" % [
 		(_manifest.get("chunks", []) as Array).size(),
@@ -111,8 +110,9 @@ func _create_shared_city_material() -> StandardMaterial3D:
 		mat.albedo_texture = load("res://assets/textures/marib_city_atlas.png") as Texture2D
 	if ResourceLoader.exists("res://assets/textures/marib_city_emission.png"):
 		mat.emission_enabled = true
+		mat.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
 		mat.emission_texture = load("res://assets/textures/marib_city_emission.png") as Texture2D
-		mat.emission = Color(1.0, 0.82, 0.50)
+		mat.emission = Color(1.0, 0.90, 0.68)
 		mat.emission_energy_multiplier = 0.0
 	return mat
 
